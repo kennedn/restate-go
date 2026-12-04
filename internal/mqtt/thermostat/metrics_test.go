@@ -104,6 +104,49 @@ func TestSubscriptionCallbackMetrics(t *testing.T) {
 	}
 }
 
+func TestThermostatSyncReseedsRadiatorMetrics(t *testing.T) {
+	lastSync := lastThermostatSyncFromMQTT.Swap(0)
+	t.Cleanup(func() { lastThermostatSyncFromMQTT.Store(lastSync) })
+	registry := prometheus.NewPedanticRegistry()
+	metrics := newThermostatMetrics(registry)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/thermostat" {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"status":{"id":"a","onoff":0,"mode":3,"temperature":{"current":195,"target":180,"heating":false}}}]}`)
+	}))
+	defer server.Close()
+	cfg := &listenerConfig{Name: "home", Timeout: 1000}
+	cfg.Radiator.URL = server.URL
+	cfg.Thermostat.URL = server.URL + "/thermostat"
+	l := &listener{Config: cfg, Base: base{RadiatorMap: map[string]string{"a": "lounge"}}, metrics: metrics}
+	status := rawStatus{}
+	status.Header.Namespace = "Appliance.Hub.Mts100.Temperature"
+	oldTarget := int64(220)
+	status.Payload.Temperature = []radiatorStatus{{Id: "a", CurrentSet: &oldTarget}}
+	metrics.observe(l, &status)
+	labels := map[string]string{"listener": "home", "radiator": "lounge", "id": "a"}
+	lastMessage, found := metricValue(t, registry, "restate_thermostat_radiator_last_message_timestamp_seconds", labels)
+	require.True(t, found)
+
+	l.thermostatSync()
+
+	for suffix, expected := range map[string]float64{
+		"room_temperature_celsius":       19.5,
+		"target_temperature_celsius":     18,
+		"heat_demand":                    0,
+		"on":                             0,
+		"mode":                           3,
+		"updates_total":                  1,
+		"last_message_timestamp_seconds": lastMessage,
+	} {
+		value, found := metricValue(t, registry, "restate_thermostat_radiator_"+suffix, labels)
+		require.True(t, found, "%s", suffix)
+		assert.Equal(t, expected, value, "%s", suffix)
+	}
+}
+
 func TestMetricsConcurrentUpdatesAndScrapes(t *testing.T) {
 	registry := prometheus.NewPedanticRegistry()
 	metrics := newThermostatMetrics(registry)

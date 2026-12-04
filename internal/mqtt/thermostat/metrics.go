@@ -6,7 +6,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// Values are retained until another MQTT observation or a process restart.
+// Values are retained until another observation or a process restart.
 // Only configured radiator IDs are used as labels to bound series cardinality.
 type thermostatMetrics struct {
 	messages     *prometheus.CounterVec
@@ -33,6 +33,13 @@ type observedTemperature struct {
 
 var defaultMetrics = newThermostatMetrics(prometheus.DefaultRegisterer)
 
+func (l *listener) radiatorMetrics() *thermostatMetrics {
+	if l.metrics != nil {
+		return l.metrics
+	}
+	return defaultMetrics
+}
+
 func newThermostatMetrics(registerer prometheus.Registerer) *thermostatMetrics {
 	labels := []string{"listener", "radiator", "id"}
 	gauge := func(name, help string) *prometheus.GaugeVec {
@@ -52,7 +59,7 @@ func newThermostatMetrics(registerer prometheus.Registerer) *thermostatMetrics {
 		room:         gauge("radiator_room_temperature_celsius", "Latest reported radiator room temperature in degrees Celsius."),
 		target:       gauge("radiator_target_temperature_celsius", "Latest reported radiator target temperature in degrees Celsius."),
 		onoff:        gauge("radiator_on", "Latest reported radiator on/off state (1 on, 0 off)."),
-		mode:         gauge("radiator_mode", "Latest reported radiator mode code from MQTT."),
+		mode:         gauge("radiator_mode", "Latest reported radiator mode code."),
 		heating:      gauge("radiator_heat_demand", "Inferred radiator heat demand: 1 if latest target exceeds latest room temperature, otherwise 0; not a boiler or valve measurement."),
 		lastSeen:     gauge("radiator_last_message_timestamp_seconds", "Unix time of the latest MQTT state entry for this radiator."),
 		temperatures: make(map[radiatorMetricKey]observedTemperature),
@@ -73,7 +80,25 @@ func (m *thermostatMetrics) observe(l *listener, status *rawStatus) {
 	default:
 		return
 	}
+	m.observeEntries(l, entries, true)
+}
 
+func (m *thermostatMetrics) observeAPI(l *listener, response *radiatorResponse) {
+	entries := make([]radiatorStatus, 0, len(response.Data))
+	for _, item := range response.Data {
+		status := item.Status
+		entries = append(entries, radiatorStatus{
+			Id:         status.Id,
+			Room:       status.Temperature.Current,
+			CurrentSet: status.Temperature.Target,
+			OnOff:      status.OnOff,
+			State:      status.Mode,
+		})
+	}
+	m.observeEntries(l, entries, false)
+}
+
+func (m *thermostatMetrics) observeEntries(l *listener, entries []radiatorStatus, fromMQTT bool) {
 	// Keep cached partial temperatures and their derived demand in the same order
 	// when callbacks arrive concurrently. Scraping never calls downstream APIs.
 	m.mu.Lock()
@@ -108,7 +133,9 @@ func (m *thermostatMetrics) observe(l *listener, status *rawStatus) {
 			}
 			m.heating.WithLabelValues(labels...).Set(demand)
 		}
-		m.lastSeen.WithLabelValues(labels...).SetToCurrentTime()
-		m.updates.WithLabelValues(labels...).Inc()
+		if fromMQTT {
+			m.lastSeen.WithLabelValues(labels...).SetToCurrentTime()
+			m.updates.WithLabelValues(labels...).Inc()
+		}
 	}
 }

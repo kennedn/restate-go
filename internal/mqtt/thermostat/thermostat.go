@@ -24,8 +24,13 @@ import (
 type radiatorResponse struct {
 	Data []struct {
 		Status struct {
+			Id          string `json:"id"`
+			OnOff       *int64 `json:"onoff"`
+			Mode        *int64 `json:"mode"`
 			Temperature struct {
-				Heating bool `json:"heating"`
+				Current *int64 `json:"current"`
+				Target  *int64 `json:"target"`
+				Heating bool   `json:"heating"`
 			} `json:"temperature,omitempty"`
 		} `json:"status,omitempty"`
 		Value json.Number `json:"value,omitempty"`
@@ -309,10 +314,7 @@ func (l *listener) startThermostatSyncStalenessCheck() {
 
 // subscriptionCallback is called when a message is received on the subscribed MQTT topic.
 func (l *listener) subscriptionCallback(_ mqtt.Client, message mqtt.Message) {
-	metrics := l.metrics
-	if metrics == nil {
-		metrics = defaultMetrics
-	}
+	metrics := l.radiatorMetrics()
 	status := rawStatus{}
 	if err := json.Unmarshal(message.Payload(), &status); err != nil {
 		metrics.messages.WithLabelValues(l.Config.Name, "invalid_json").Inc()
@@ -471,6 +473,8 @@ func (l *listener) thermostatSync() {
 		logging.Log(logging.Info, "No radiator status data received")
 		return
 	}
+
+	l.radiatorMetrics().observeAPI(l, radiatorStatus)
 
 	// Set heat to min / max based on any TRV heating requests
 	var heat int64 = 50
